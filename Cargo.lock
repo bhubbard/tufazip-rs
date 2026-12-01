@@ -2344,7 +2344,7 @@ dependencies = [
 
 [[package]]
 name = "tufazip-arith"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "rand",
  "rand_chacha",
@@ -2355,7 +2355,7 @@ dependencies = [
 
 [[package]]
 name = "tufazip-cli"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -2378,9 +2378,10 @@ dependencies = [
 
 [[package]]
 name = "tufazip-codec"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "candle-core",
+ "candle-metal-kernels",
  "candle-nn",
  "hex",
  "rand",
@@ -2400,7 +2401,7 @@ dependencies = [
 
 [[package]]
 name = "tufazip-preprocess"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "sha2",
  "tempfile",
@@ -2409,7 +2410,7 @@ dependencies = [
 
 [[package]]
 name = "tufazip-prior"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "half",
  "hex",

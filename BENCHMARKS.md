@@ -32,6 +32,30 @@ cargo run --release --example benchmark --features tufazip-codec/metal -- --back
 
 ---
 
+## v0.3.0 Performance Tracks vs v0.2.1 Baseline (Apple M3 Pro, `--release`)
+
+Measured on the expanded in-repo corpus (`435,138` bytes across 25 files) after implementing the four `v0.3.0` tracks:
+1. **KV-cached `K`-token online stride** (`--online-update-len <K>`)
+2. **Fused Metal Adam MSL kernel + skipping `m` when `beta1 == 0.0` + fused Metal `RmsNorm` / `RoPE` / `SDPA`**
+3. **Async-pipelined arithmetic coding** (default; `--sync-coding` to disable)
+4. **`TZC1` chunked bounded-RAM streaming** (`--chunk-tokens`, `--parallel-chunks`, lifting the `u32` token limit)
+
+| Benchmark (`--release`) | `v0.2.1` Baseline | `v0.3.0` (Optimized) | Speedup vs `v0.2.1` | Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| **Accelerate — `tiny` Compress** | 0.322 s (`3,178.0 tok/s`) | **0.204 s (`5,030.9 tok/s`)** | **1.58&times;** | Async coding + `beta1=0` fast path |
+| **Accelerate — `tiny` Decompress** | 0.302 s (`3,395.6 tok/s`) | **0.191 s (`5,373.9 tok/s`)** | **1.58&times;** | `beta1=0` fast path |
+| **Accelerate — `medium` 4L (`K=1`)** | 1.953 s (`524.3 tok/s`) | **0.792 s (`1,293.4 tok/s`)** | **2.47&times;** | Async coding (`6.072 bpt`) |
+| **Accelerate — `medium` 4L (`K=16`, KV-cached, `beta1=0`, async)** | &mdash; | **0.164 s (`6,237.3 tok/s`)** | **11.90&times;** | **4.82&times;** faster than `K=1` (`7.728 bpt` on 1,024-tok sample) |
+| **Accelerate — `v2` 12L Fwd (`F32`, `b=1x192`)** | 239.02 ms (`803.3 tok/s`) | **113.65 ms (`1,689.4 tok/s`)** | **2.10&times;** | Fused CPU `RmsNorm` + cached masks |
+| **Accelerate — `v2` 12L Fwd (`F32`, `b=4x192`)** | 764.94 ms (`1,004.0 tok/s`) | **494.89 ms (`1,551.9 tok/s`)** | **1.55&times;** | Zero Rayon contention |
+| **Metal — `medium` 4L (`K=1`, fused Adam + RmsNorm + async)** | 3.646 s (`280.8 tok/s`) | **1.900 s (`538.9 tok/s`)** | **1.92&times;** | Single-dispatch MSL Adam + `FusedMetalRmsNorm` |
+| **Metal — `v2` 12L Fwd (`F32`, `b=1x192`)** | 51.31 ms (`3,742.0 tok/s`) | **40.29 ms (`4,765.2 tok/s`)** | **1.27&times;** | Fused Metal `RmsNorm` |
+| **Metal — `v2` 12L Fwd (`F32`, `b=4x192`)** | 230.12 ms (`3,337.3 tok/s`) | **169.92 ms (`4,519.7 tok/s`)** | **1.35&times;** | Fused Metal `RmsNorm` |
+
+*Note: On the small `4L/256d` model, Metal `K=16` single-token decode steps (`352.6 tok/s`, `2.904 s`) are host-dispatch bound compared to Apple Accelerate (`6,237.3 tok/s`, `0.164 s`).*
+
+---
+
 ## Optimization Impact: Paired Before (`fdf2b21`) vs After
 
 Back-to-back paired comparison against baseline commit `fdf2b21` under identical machine conditions (`lowpowermode 1`, load avg `16.89–17.41`), measuring Tier 1–2 optimizations (single-pass CDF + `u64` 32-bit arithmetic fast path, flat open-addressed bigram hash table + cached `n_bits` + scratch buffer reuse, single-pass `CpuAdamInplaceOp` with fused `step_clipped`, 8-lane SIMD `FusedCpuRmsNorm`, single-sync GPU gradient norm, precomputed causal mask / RoPE views, and CPU `cross_entropy_sum_cpu`):

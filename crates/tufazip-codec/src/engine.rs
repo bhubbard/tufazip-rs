@@ -13,15 +13,20 @@ use tufazip_arith::{
     DEFAULT_STATE_BITS,
 };
 
+use crate::async_coder::AsyncEncoderHandle;
 use crate::checkpoint::{
     load_checkpoint, mark_done, save_checkpoint, stop_requested, CheckpointMetadata,
     CHECKPOINT_VERSION,
 };
-use crate::config::{lr_at, resolve_device, CodecConfig, CodecMode, OnlineLoss};
+use crate::config::{lr_at, resolve_device, CodecConfig, CodecMode, CodingPipeline, OnlineLoss};
 use crate::error::CodecError;
 use crate::model::{ForwardMode, OutputSlice, PriorLoadInfo, Transformer};
 use crate::optim::Adam;
 use crate::rng::DeterministicRng;
+use crate::stream::{
+    detect_stream_format, inspect_token_file_len, run_chunked_compress, run_chunked_decompress,
+    ChunkCompressOutput, StreamFormat,
+};
 
 const LOG2: f64 = std::f64::consts::LN_2;
 
@@ -347,6 +352,217 @@ pub fn run_codec(
     config.validate(mode)?;
     let input_path = input_path.as_ref();
     let output_path = output_path.as_ref();
+
+    match mode {
+        CodecMode::Decompress => {
+            let mut in_file = File::open(input_path)?;
+            if let StreamFormat::ChunkedV1(header) = detect_stream_format(&mut in_file)? {
+                drop(in_file);
+                return run_chunked_decompress_codec(
+                    input_path,
+                    output_path,
+                    config,
+                    &header,
+                    stop_flag,
+                );
+            }
+        }
+        CodecMode::Compress => {
+            let total_tokens = inspect_token_file_len(input_path)?;
+            let capped_tokens = config
+                .max_tokens
+                .map_or(total_tokens, |m| total_tokens.min(m as u64));
+            if config.chunk_tokens.is_some() || capped_tokens > u64::from(u32::MAX) {
+                let chunk_size = config.chunk_tokens.unwrap_or(10_000_000);
+                return run_chunked_compress_codec(
+                    input_path,
+                    output_path,
+                    config,
+                    capped_tokens,
+                    chunk_size,
+                    stop_flag,
+                );
+            }
+        }
+        CodecMode::EstimateOnly => {}
+    }
+
+    run_single_stream(input_path, output_path, config, mode, stop_flag)
+}
+
+fn run_chunked_compress_codec(
+    input_path: &Path,
+    output_path: &Path,
+    config: &CodecConfig,
+    total_tokens: u64,
+    chunk_size_tokens: u64,
+    stop_flag: Arc<AtomicBool>,
+) -> Result<RunOutcome, CodecError> {
+    let start = Instant::now();
+    let online_update_len = u32::try_from(config.online_update_len).map_err(|_| {
+        CodecError::InvalidConfig("online_update_len exceeds u32 header range".to_owned())
+    })?;
+    let mut chunk_cfg = config.clone();
+    chunk_cfg.chunk_tokens = None;
+    chunk_cfg.parallel_chunks = 1;
+    chunk_cfg.max_tokens = None;
+    chunk_cfg.checkpoint_dir = None;
+    chunk_cfg.stop_after_blocks = None;
+
+    let (compressed_bytes, modeled_bits) = run_chunked_compress(
+        input_path,
+        output_path,
+        total_tokens,
+        chunk_size_tokens,
+        online_update_len,
+        config.parallel_chunks,
+        |_chunk_idx, tokens| {
+            let tmp = tempfile::tempdir()?;
+            let in_pp = tmp.path().join("chunk.pp");
+            let out_bin = tmp.path().join("chunk.bin");
+            {
+                let mut w = BufWriter::new(File::create(&in_pp)?);
+                for &tok in &tokens {
+                    w.write_all(&tok.to_be_bytes())?;
+                }
+                w.flush()?;
+            }
+            let summary = match run_single_stream(
+                &in_pp,
+                &out_bin,
+                &chunk_cfg,
+                CodecMode::Compress,
+                Arc::clone(&stop_flag),
+            )? {
+                RunOutcome::Completed(s) => s,
+                RunOutcome::RequeueRequested { .. } => {
+                    return Err(CodecError::InvalidData(
+                        "chunked compression interrupted by stop request".to_owned(),
+                    ));
+                }
+            };
+            let payload = fs::read(&out_bin)?;
+            Ok(ChunkCompressOutput {
+                chunk_tokens: tokens.len() as u64,
+                payload,
+                modeled_bits: summary.modeled_bits,
+            })
+        },
+    )?;
+
+    let elapsed_seconds = start.elapsed().as_secs_f64();
+    let orig_usize = usize::try_from(total_tokens).unwrap_or(usize::MAX);
+    let bytes_per_token = config
+        .raw_bytes
+        .filter(|_| total_tokens > 0)
+        .map(|raw| (raw as f64) / (total_tokens as f64));
+    let modeled_bits_per_token = if total_tokens > 0 {
+        modeled_bits / (total_tokens as f64)
+    } else {
+        0.0
+    };
+    let actual_bits_per_byte = config
+        .raw_bytes
+        .filter(|&r| r > 0)
+        .map(|r| (compressed_bytes as f64) * 8.0 / (r as f64));
+
+    Ok(RunOutcome::Completed(RunSummary {
+        symbols: orig_usize,
+        original_tokens: orig_usize,
+        modeled_bits,
+        modeled_payload_bytes: modeled_bits / 8.0,
+        modeled_bits_per_token,
+        modeled_bits_per_byte: bytes_per_token.map(|b| modeled_bits_per_token / b),
+        actual_compressed_bytes: Some(compressed_bytes),
+        actual_bits_per_byte,
+        vocab_bytes: config.vocab_bytes,
+        prior_archive_bytes: 0,
+        initial_prior_sha256: None,
+        prior_source_depth: 0,
+        prior_initialization_kind: None,
+        prior_block_mapping: None,
+        elapsed_seconds,
+    }))
+}
+
+fn run_chunked_decompress_codec(
+    input_path: &Path,
+    output_path: &Path,
+    config: &CodecConfig,
+    header: &crate::stream::ChunkedHeader,
+    stop_flag: Arc<AtomicBool>,
+) -> Result<RunOutcome, CodecError> {
+    let start = Instant::now();
+    let mut chunk_cfg = config.clone();
+    chunk_cfg.online_update_len = (header.online_update_len as usize).max(1);
+    chunk_cfg.chunk_tokens = None;
+    chunk_cfg.parallel_chunks = 1;
+    chunk_cfg.max_tokens = None;
+    chunk_cfg.checkpoint_dir = None;
+    chunk_cfg.stop_after_blocks = None;
+
+    let decoded_tokens = run_chunked_decompress(
+        input_path,
+        output_path,
+        header,
+        config.parallel_chunks,
+        |_chunk_idx, _chunk_tokens, payload| {
+            let tmp = tempfile::tempdir()?;
+            let in_bin = tmp.path().join("chunk.bin");
+            let out_pp = tmp.path().join("chunk.pp");
+            fs::write(&in_bin, &payload)?;
+            match run_single_stream(
+                &in_bin,
+                &out_pp,
+                &chunk_cfg,
+                CodecMode::Decompress,
+                Arc::clone(&stop_flag),
+            )? {
+                RunOutcome::Completed(_) => {}
+                RunOutcome::RequeueRequested { .. } => {
+                    return Err(CodecError::InvalidData(
+                        "chunked decompression interrupted by stop request".to_owned(),
+                    ));
+                }
+            }
+            read_be16_tokens(&out_pp)
+        },
+    )?;
+
+    let elapsed_seconds = start.elapsed().as_secs_f64();
+    let orig_usize = usize::try_from(decoded_tokens).unwrap_or(usize::MAX);
+    let actual_compressed_bytes = Some(fs::metadata(input_path)?.len());
+    let actual_bits_per_byte = match (actual_compressed_bytes, config.raw_bytes) {
+        (Some(bytes), Some(raw)) if raw > 0 => Some((bytes as f64) * 8.0 / (raw as f64)),
+        _ => None,
+    };
+
+    Ok(RunOutcome::Completed(RunSummary {
+        symbols: orig_usize,
+        original_tokens: orig_usize,
+        modeled_bits: 0.0,
+        modeled_payload_bytes: 0.0,
+        modeled_bits_per_token: 0.0,
+        modeled_bits_per_byte: None,
+        actual_compressed_bytes,
+        actual_bits_per_byte,
+        vocab_bytes: config.vocab_bytes,
+        prior_archive_bytes: 0,
+        initial_prior_sha256: None,
+        prior_source_depth: 0,
+        prior_initialization_kind: None,
+        prior_block_mapping: None,
+        elapsed_seconds,
+    }))
+}
+
+fn run_single_stream(
+    input_path: &Path,
+    output_path: &Path,
+    config: &CodecConfig,
+    mode: CodecMode,
+    stop_flag: Arc<AtomicBool>,
+) -> Result<RunOutcome, CodecError> {
     let device = resolve_device(config.device)?;
     let compute_dtype = config.effective_compute_dtype(&device);
 
@@ -545,12 +761,36 @@ pub fn run_codec(
         file_data.resize(file_len, 0);
     }
     let block_len = batch.max((config.block_len / batch) * batch);
-    let total_steps = file_len / batch;
+    let k_stride = config.online_update_len;
+    let total_steps = if k_stride == 1 {
+        file_len / batch
+    } else {
+        let mut steps = 0usize;
+        let mut pos = 0usize;
+        while pos < file_len {
+            let cur = (file_len - pos).min(block_len);
+            let stride = cur / batch;
+            if stride > 0 {
+                steps += 1 + stride.saturating_sub(1).div_ceil(k_stride);
+            }
+            pos += cur;
+        }
+        steps
+    };
     let min_lr = config.optim.lr * config.optim.min_lr_ratio;
     let bytes_per_token = config
         .raw_bytes
         .filter(|_| original_len > 0)
         .map(|raw| (raw as f64) / (original_len as f64));
+
+    let mut async_encoder =
+        if mode == CodecMode::Compress && config.coding_pipeline == CodingPipeline::Async {
+            encoder
+                .take()
+                .map(|enc| AsyncEncoderHandle::spawn(enc, vocab_size, 4))
+        } else {
+            None
+        };
 
     let (
         mut n_symbols,
@@ -588,6 +828,8 @@ pub fn run_codec(
         "step", "symbols", "comp_bytes", "bpt_loc", "bpt_cum", "bpb_loc", "bpb_cum", "kS/s", "lr"
     ));
 
+    let mut kv_cache = (k_stride > 1).then(|| model.new_kv_cache());
+
     while block_start < file_len {
         if config.retrain.period > 0
             && block_start.saturating_sub(last_retrain_pos) >= config.retrain.period
@@ -610,7 +852,12 @@ pub fn run_codec(
         let block_stride = cur_block_len / batch;
         let stream_base: Vec<usize> = (0..batch).map(|b| block_start + b * block_stride).collect();
 
-        for stream_pos in 0..block_stride {
+        let step_limit = if k_stride == 1 {
+            block_stride
+        } else {
+            block_stride.min(1)
+        };
+        for stream_pos in 0..step_limit {
             let window = stream_pos.min(ctx_len);
             let seq_len = window.max(1);
             let mut inp_vec = Vec::with_capacity(batch * seq_len);
@@ -650,7 +897,20 @@ pub fn run_codec(
                 .squeeze(1)?
                 .to_dtype(DType::F32)?;
 
-            let cached_cpu_logits = if encoder.is_some() || decoder.is_some() {
+            let cached_cpu_logits = if let Some(async_enc) = &mut async_encoder {
+                let flat_logits = code_logits
+                    .detach()
+                    .to_device(&Device::Cpu)?
+                    .contiguous()?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                let targets: Vec<u16> = stream_base
+                    .iter()
+                    .map(|&base| file_data[base + stream_pos])
+                    .collect();
+                async_enc.submit_batch(flat_logits, targets)?;
+                None
+            } else if encoder.is_some() || decoder.is_some() {
                 let cpu_logits = code_logits
                     .detach()
                     .to_device(&Device::Cpu)?
@@ -744,6 +1004,161 @@ pub fn run_codec(
             }
         }
 
+        if let Some(cache) = kv_cache.as_mut() {
+            let mut stream_pos = 1usize;
+            while stream_pos < block_stride {
+                let k_len = k_stride.min(block_stride - stream_pos);
+                let prefill_len = stream_pos.min(ctx_len - k_len + 1);
+                cache.clear();
+
+                let lr = lr_at(
+                    train_step,
+                    config.optim.lr,
+                    min_lr,
+                    config.optim.warmup,
+                    total_steps,
+                );
+                optimizer.set_learning_rate(lr);
+
+                let mut prefill_vec = Vec::with_capacity(batch * prefill_len);
+                let prefill_start = stream_pos - prefill_len;
+                for &base in &stream_base {
+                    for off in prefill_start..stream_pos {
+                        prefill_vec.push(u32::from(file_data[base + off]));
+                    }
+                }
+                let prefill_t = Tensor::from_vec(prefill_vec, (batch, prefill_len), &device)?;
+                let first_logits =
+                    model.forward_cached(&prefill_t, cache, OutputSlice::Last, compute_dtype)?;
+
+                let mut chunk_nats = 0.0f64;
+                for t in 0..k_len {
+                    let step_logits = if t == 0 {
+                        first_logits.clone()
+                    } else {
+                        let prev_vec: Vec<u32> = stream_base
+                            .iter()
+                            .map(|&base| u32::from(file_data[base + stream_pos + t - 1]))
+                            .collect();
+                        let step_t = Tensor::from_vec(prev_vec, (batch, 1), &device)?;
+                        model.forward_cached(&step_t, cache, OutputSlice::Last, compute_dtype)?
+                    };
+                    let step_f32 = step_logits.squeeze(1)?.to_dtype(DType::F32)?;
+
+                    if let Some(async_enc) = &mut async_encoder {
+                        let flat_logits = step_f32
+                            .detach()
+                            .to_device(&Device::Cpu)?
+                            .contiguous()?
+                            .flatten_all()?
+                            .to_vec1::<f32>()?;
+                        let targets: Vec<u16> = stream_base
+                            .iter()
+                            .map(|&base| file_data[base + stream_pos + t])
+                            .collect();
+                        async_enc.submit_batch(flat_logits, targets)?;
+                    } else if encoder.is_some() || decoder.is_some() {
+                        let cpu_logits = step_f32
+                            .detach()
+                            .to_device(&Device::Cpu)?
+                            .contiguous()?
+                            .to_vec2::<f32>()?;
+                        for (i, row_logits) in cpu_logits.iter().enumerate() {
+                            make_freq_table_into(row_logits, &mut freq_buf);
+                            let pos = stream_base[i] + stream_pos + t;
+                            if let Some(dec) = &mut decoder {
+                                let sym = dec.read(&freq_buf)?;
+                                file_data[pos] = sym as u16;
+                            } else if let Some(enc) = &mut encoder {
+                                enc.write(&freq_buf, usize::from(file_data[pos]))?;
+                            }
+                        }
+                    } else {
+                        let flat_logits = step_f32
+                            .detach()
+                            .to_device(&Device::Cpu)?
+                            .contiguous()?
+                            .flatten_all()?
+                            .to_vec1::<f32>()?;
+                        let targets: Vec<u16> = stream_base
+                            .iter()
+                            .map(|&base| file_data[base + stream_pos + t])
+                            .collect();
+                        chunk_nats += crate::async_coder::cross_entropy_sum_flat(
+                            &flat_logits,
+                            vocab_size,
+                            &targets,
+                        );
+                    }
+                }
+
+                cache.clear();
+                let train_seq = prefill_len + k_len - 1;
+                let mut train_inp = Vec::with_capacity(batch * train_seq);
+                let mut train_tgt = Vec::with_capacity(batch * k_len);
+                for &base in &stream_base {
+                    for off in prefill_start..(stream_pos + k_len - 1) {
+                        train_inp.push(u32::from(file_data[base + off]));
+                    }
+                    for off in stream_pos..(stream_pos + k_len) {
+                        train_tgt.push(u32::from(file_data[base + off]));
+                    }
+                }
+                let train_inp_t = Tensor::from_vec(train_inp, (batch, train_seq), &device)?;
+                let train_tgt_t = Tensor::from_vec(train_tgt, batch * k_len, &device)?;
+
+                let train_logits = {
+                    let mut eval_mode = ForwardMode::Eval;
+                    model.forward(
+                        &train_inp_t,
+                        OutputSlice::Range {
+                            start: prefill_len - 1,
+                            len: k_len,
+                        },
+                        &mut eval_mode,
+                        compute_dtype,
+                    )?
+                };
+                let flat_train_logits = train_logits
+                    .to_dtype(DType::F32)?
+                    .reshape((batch * k_len, vocab_size))?;
+                let loss = candle_nn::loss::cross_entropy(&flat_train_logits, &train_tgt_t)?;
+                if (async_encoder.is_some() || decoder.is_some() || encoder.is_some())
+                    && mode != CodecMode::EstimateOnly
+                {
+                    chunk_nats = f64::from(loss.to_scalar::<f32>()?) * ((batch * k_len) as f64);
+                }
+                let grads = loss.backward()?;
+                let _grad_norm = optimizer.step_clipped(&grads, config.optim.clip)?;
+
+                n_bits += chunk_nats / LOG2;
+                n_symbols += batch * k_len;
+                train_step += 1;
+                stream_pos += k_len;
+
+                let is_last = block_start + cur_block_len >= file_len && stream_pos >= block_stride;
+                if (config.log_interval > 0 && n_symbols - last_symbols >= config.log_interval)
+                    || is_last
+                {
+                    let now = Instant::now();
+                    let dt = now.duration_since(last_time).as_secs_f64().max(1e-6);
+                    let delta_syms = (n_symbols - last_symbols) as f64;
+                    let local_bpt = (n_bits - last_bits) / delta_syms;
+                    let cum_bpt = n_bits / (n_symbols as f64);
+                    let local_bpb = bytes_per_token.map_or(f64::NAN, |b| local_bpt / b);
+                    let cum_bpb = bytes_per_token.map_or(f64::NAN, |b| cum_bpt / b);
+                    let ks_per_s = delta_syms / (dt * 1000.0);
+                    logger.line(&format!(
+                        "{train_step:8} {n_symbols:11} {:11.0} {local_bpt:7.3} {cum_bpt:7.3} {local_bpb:8.4} {cum_bpb:8.4} {ks_per_s:7.2} {lr:9.3e}",
+                        n_bits / 8.0
+                    ));
+                    last_symbols = n_symbols;
+                    last_bits = n_bits;
+                    last_time = now;
+                }
+            }
+        }
+
         if mode == CodecMode::Decompress {
             if let Some(out_file) = &mut decode_out_file {
                 let end = (block_start + cur_block_len).min(original_len);
@@ -782,9 +1197,15 @@ pub fn run_codec(
                 let retrain_adam_steps =
                     retrain_optimizer.export_state("retrain_adam", &mut tensors)?;
 
-                let (encoder_state, bit_out_state) = match &mut encoder {
-                    Some(enc) => (Some(enc.state()), Some(enc.bit_stream_mut().state()?)),
-                    None => (None, None),
+                let (encoder_state, bit_out_state) = if let Some(async_enc) = &mut async_encoder {
+                    let snap = async_enc.snapshot()?;
+                    n_bits = snap.accumulated_nats / LOG2;
+                    (Some(snap.encoder_state), Some(snap.bit_out_state))
+                } else {
+                    match &mut encoder {
+                        Some(enc) => (Some(enc.state()), Some(enc.bit_stream_mut().state()?)),
+                        None => (None, None),
+                    }
                 };
                 let (decoder_state, bit_in_state) = match &mut decoder {
                     Some(dec) => (Some(dec.state()), Some(dec.bit_stream_mut().state()?)),
@@ -838,6 +1259,11 @@ pub fn run_codec(
                     out.flush()?;
                     out.get_ref().sync_all()?;
                 }
+                if let Some(async_enc) = async_encoder.take() {
+                    let (mut enc, _) = async_enc.finish()?;
+                    enc.bit_stream_mut().flush()?;
+                    enc.bit_stream_mut().get_ref().get_ref().sync_all()?;
+                }
                 if let Some(enc) = &mut encoder {
                     enc.bit_stream_mut().flush()?;
                     enc.bit_stream_mut().get_ref().get_ref().sync_all()?;
@@ -850,6 +1276,13 @@ pub fn run_codec(
         }
     }
 
+    if let Some(async_enc) = async_encoder.take() {
+        let (enc, total_nats) = async_enc.finish()?;
+        n_bits = total_nats / LOG2;
+        let mut out_writer = enc.into_inner()?;
+        out_writer.flush()?;
+        out_writer.get_ref().sync_all()?;
+    }
     if let Some(enc) = encoder.take() {
         let mut out_writer = enc.into_inner()?;
         out_writer.flush()?;

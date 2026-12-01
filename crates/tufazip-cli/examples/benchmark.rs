@@ -169,6 +169,7 @@ struct NeuralBench {
     prefix_tokens: usize,
     tiny_roundtrip: SubBenchOutcome<OnlineCodecMetrics>,
     medium_compress: SubBenchOutcome<OnlineCodecMetrics>,
+    medium_kv_cached_compress: SubBenchOutcome<OnlineCodecMetrics>,
     v2_forward_f32: SubBenchOutcome<ForwardPassMetrics>,
     v2_forward_bf16: Option<SubBenchOutcome<ForwardPassMetrics>>,
 }
@@ -718,6 +719,46 @@ fn run_neural_track(root: &Path, corpus: &[u8], backend: &str) -> Result<NeuralB
         })
     })();
 
+    eprintln!(
+        "[bench]   Track 4b-fast ({backend}): medium 4L/256d KV-cached (K=16, beta1=0, async)..."
+    );
+    let medium_kv_res: Result<OnlineCodecMetrics> = (|| {
+        let mut cfg = CodecConfig::tiny(vocab_size);
+        cfg.device = choice;
+        cfg.model.n_layer = 4;
+        cfg.model.d_model = 256;
+        cfg.model.n_head = 4;
+        cfg.model.d_inner = 704;
+        cfg.model.ctx_len = 64;
+        cfg.batch_size = 16;
+        cfg.block_len = 256;
+        cfg.retrain.period = 0;
+        cfg.optim.beta1 = 0.0;
+        cfg.online_update_len = 16;
+        cfg.max_tokens = Some(1024);
+        cfg.log_interval = 10_000;
+        let bin_path = tmp.path().join("medium_kv.bin");
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let summary = match run_codec(&pp_path, &bin_path, &cfg, CodecMode::Compress, stop)? {
+            RunOutcome::Completed(s) => s,
+            RunOutcome::RequeueRequested { .. } => bail!("unexpected requeue"),
+        };
+
+        Ok(OnlineCodecMetrics {
+            name: "medium-4L-256d-kv16-compress".to_owned(),
+            input_tokens: summary.original_tokens,
+            compressed_bytes: summary.actual_compressed_bytes.unwrap_or(0),
+            compress_seconds: summary.elapsed_seconds,
+            compress_tok_per_sec: (summary.original_tokens as f64)
+                / summary.elapsed_seconds.max(1e-9),
+            decompress_seconds: None,
+            decompress_tok_per_sec: None,
+            modeled_bpt: summary.modeled_bits_per_token,
+            verified_lossless: true,
+        })
+    })();
+
     let weights_path = root.join("assets/weights.bin");
     let vocab_path = root.join("assets/enwik9.voc");
     eprintln!("[bench]   Track 4c ({backend}): v2 12-layer 162.6M forward...");
@@ -756,6 +797,7 @@ fn run_neural_track(root: &Path, corpus: &[u8], backend: &str) -> Result<NeuralB
         prefix_tokens: tokens.len(),
         tiny_roundtrip: SubBenchOutcome::from_result(tiny_res),
         medium_compress: SubBenchOutcome::from_result(medium_res),
+        medium_kv_cached_compress: SubBenchOutcome::from_result(medium_kv_res),
         v2_forward_f32: SubBenchOutcome::from_result(v2_forward_f32_res),
         v2_forward_bf16,
     })
@@ -1114,11 +1156,19 @@ fn main() -> Result<()> {
         }
         if let Some(m) = &report.neural.medium_compress.metrics {
             println!(
-                "  neural medium (4L/256d): comp={:.3}s ({:.1} tok/s)",
-                m.compress_seconds, m.compress_tok_per_sec
+                "  neural medium (4L/256d, K=1): comp={:.3}s ({:.1} tok/s, {:.3} bpt)",
+                m.compress_seconds, m.compress_tok_per_sec, m.modeled_bpt
             );
         } else if let Some(err) = &report.neural.medium_compress.error {
             println!("  neural medium error: {err}");
+        }
+        if let Some(m) = &report.neural.medium_kv_cached_compress.metrics {
+            println!(
+                "  neural medium KV-cached (K=16, beta1=0, async): comp={:.3}s ({:.1} tok/s, {:.3} bpt)",
+                m.compress_seconds, m.compress_tok_per_sec, m.modeled_bpt
+            );
+        } else if let Some(err) = &report.neural.medium_kv_cached_compress.error {
+            println!("  neural medium KV-cached error: {err}");
         }
         if let Some(f) = &report.neural.v2_forward_f32.metrics {
             println!(

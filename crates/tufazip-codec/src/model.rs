@@ -8,6 +8,7 @@ use tufazip_prior::{plan_depth_prior, read_archive, InitializationKind, PriorArc
 
 use crate::config::{ModelConfig, NormStyle, PositionType};
 use crate::error::CodecError;
+use crate::kv_cache::{KvCache, LayerKvCache};
 use crate::rng::DeterministicRng;
 
 const RMS_NORM_EPS: f64 = 1e-5;
@@ -324,6 +325,27 @@ impl RmsNorm {
             };
             return Ok(x_c.apply_op2(weight.as_tensor(), FusedCpuRmsNorm { eps: self.eps })?);
         }
+        if x.device().is_metal() {
+            return crate::gpu_ops::rms_norm_train(x, weight.as_tensor(), self.eps);
+        }
+        self.forward_unfused(x, weight)
+    }
+
+    fn forward_eval(&self, x: &Tensor) -> Result<Tensor, CodecError> {
+        let Some(weight) = &self.weight else {
+            return Ok(x.clone());
+        };
+        if x.device().is_cpu() && x.dtype() == DType::F32 && weight.dtype() == DType::F32 {
+            let x_c = if x.is_contiguous() {
+                x.clone()
+            } else {
+                x.contiguous()?
+            };
+            return Ok(x_c.apply_op2(weight.as_tensor(), FusedCpuRmsNorm { eps: self.eps })?);
+        }
+        if !x.device().is_cpu() {
+            return crate::gpu_ops::rms_norm_eval(x, weight.as_tensor(), self.eps as f32);
+        }
         self.forward_unfused(x, weight)
     }
 }
@@ -367,7 +389,7 @@ fn build_rope_cache(
     head_dim: usize,
     base: f64,
     device: &Device,
-) -> Result<(Tensor, Tensor), CodecError> {
+) -> Result<(Tensor, Tensor, Tensor, Tensor), CodecError> {
     if head_dim % 2 != 0 {
         return Err(CodecError::InvalidConfig(format!(
             "head_dim ({head_dim}) must be even for RoPE"
@@ -376,12 +398,15 @@ fn build_rope_cache(
     let half = head_dim / 2;
     let mut cos_data = vec![0.0f32; ctx_len * head_dim];
     let mut sin_data = vec![0.0f32; ctx_len * head_dim];
+    let mut cos_half_data = vec![0.0f32; ctx_len * half];
+    let mut sin_half_data = vec![0.0f32; ctx_len * half];
     let inv_freq: Vec<f64> = (0..half)
         .map(|i| 1.0f64 / base.powf((2 * i) as f64 / head_dim as f64))
         .collect();
 
     for pos in 0..ctx_len {
         let row = pos * head_dim;
+        let half_row = pos * half;
         for (i, &freq) in inv_freq.iter().enumerate() {
             let angle = (pos as f64) * freq;
             let c = angle.cos() as f32;
@@ -390,12 +415,16 @@ fn build_rope_cache(
             cos_data[row + half + i] = c;
             sin_data[row + i] = s;
             sin_data[row + half + i] = s;
+            cos_half_data[half_row + i] = c;
+            sin_half_data[half_row + i] = s;
         }
     }
 
     let cos = Tensor::from_vec(cos_data, (1, 1, ctx_len, head_dim), device)?;
     let sin = Tensor::from_vec(sin_data, (1, 1, ctx_len, head_dim), device)?;
-    Ok((cos, sin))
+    let cos_half = Tensor::from_vec(cos_half_data, (ctx_len, half), device)?;
+    let sin_half = Tensor::from_vec(sin_half_data, (ctx_len, half), device)?;
+    Ok((cos, sin, cos_half, sin_half))
 }
 
 fn apply_rope(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor, CodecError> {
@@ -502,6 +531,50 @@ impl Attention {
         })
     }
 
+    fn project_qkv_raw(
+        &self,
+        x: &Tensor,
+        batch: usize,
+        seq: usize,
+        compute_dtype: DType,
+    ) -> Result<(Tensor, Tensor, Tensor), CodecError> {
+        let qkv = linear_forward(x, &self.qkv, compute_dtype)?;
+        let qkv_split = qkv
+            .reshape((batch, seq, 3, self.n_head, self.d_head))?
+            .permute((2, 0, 3, 1, 4))?
+            .contiguous()?;
+        let q = qkv_split.narrow(0, 0, 1)?.squeeze(0)?;
+        let k = qkv_split.narrow(0, 1, 1)?.squeeze(0)?;
+        let v = qkv_split.narrow(0, 2, 1)?.squeeze(0)?;
+        Ok((q, k, v))
+    }
+
+    fn project_qkv(
+        &self,
+        x: &Tensor,
+        batch: usize,
+        seq: usize,
+        compute_dtype: DType,
+    ) -> Result<(Tensor, Tensor, Tensor), CodecError> {
+        let (q, k, v) = self.project_qkv_raw(x, batch, seq, compute_dtype)?;
+        let q = self.q_norm.forward(&q)?;
+        let k = self.k_norm.forward(&k)?;
+        Ok((q, k, v))
+    }
+
+    fn project_qkv_eval(
+        &self,
+        x: &Tensor,
+        batch: usize,
+        seq: usize,
+        compute_dtype: DType,
+    ) -> Result<(Tensor, Tensor, Tensor), CodecError> {
+        let (q, k, v) = self.project_qkv_raw(x, batch, seq, compute_dtype)?;
+        let q = self.q_norm.forward_eval(&q)?;
+        let k = self.k_norm.forward_eval(&k)?;
+        Ok((q, k, v))
+    }
+
     fn forward(
         &self,
         x: &Tensor,
@@ -512,17 +585,7 @@ impl Attention {
         compute_dtype: DType,
     ) -> Result<Tensor, CodecError> {
         let (batch, seq, d_model) = x.dims3()?;
-        let qkv = linear_forward(x, &self.qkv, compute_dtype)?;
-        let qkv_split = qkv
-            .reshape((batch, seq, 3, self.n_head, self.d_head))?
-            .permute((2, 0, 3, 1, 4))?
-            .contiguous()?;
-        let q = qkv_split.narrow(0, 0, 1)?.squeeze(0)?;
-        let k = qkv_split.narrow(0, 1, 1)?.squeeze(0)?;
-        let v = qkv_split.narrow(0, 2, 1)?.squeeze(0)?;
-
-        let q = self.q_norm.forward(&q)?;
-        let k = self.k_norm.forward(&k)?;
+        let (q, k, v) = self.project_qkv(x, batch, seq, compute_dtype)?;
 
         let scores = if self.position_type == PositionType::Rope {
             let cos = rope_cos
@@ -596,6 +659,72 @@ impl Attention {
         };
         let out = prob
             .matmul(&v)?
+            .transpose(1, 2)?
+            .contiguous()?
+            .reshape((batch, seq, d_model))?;
+        linear_forward(&out, &self.proj, compute_dtype)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_cached(
+        &self,
+        x: &Tensor,
+        rope_cos: &Tensor,
+        rope_sin: &Tensor,
+        rope_cos_half: &Tensor,
+        rope_sin_half: &Tensor,
+        causal_mask: Option<&Tensor>,
+        pos_offset: usize,
+        layer_cache: &mut LayerKvCache,
+        compute_dtype: DType,
+    ) -> Result<Tensor, CodecError> {
+        let (batch, seq, d_model) = x.dims3()?;
+        let (q, k, v) = self.project_qkv_eval(x, batch, seq, compute_dtype)?;
+
+        let (q, k) = if !x.device().is_cpu() {
+            (
+                crate::gpu_ops::rope_eval(&q, rope_cos_half, rope_sin_half)?,
+                crate::gpu_ops::rope_eval(&k, rope_cos_half, rope_sin_half)?,
+            )
+        } else {
+            (
+                apply_rope(&q, rope_cos, rope_sin)?,
+                apply_rope(&k, rope_cos, rope_sin)?,
+            )
+        };
+        let (k_all, v_all) = layer_cache.append(&k, &v)?;
+
+        let scale = 1.0 / (self.d_head as f64).sqrt();
+        if seq == 1 || pos_offset == 0 {
+            if let Some(sdpa_out) =
+                crate::gpu_ops::sdpa_eval(&q, &k_all, &v_all, seq > 1, scale as f32)?
+            {
+                let out = sdpa_out
+                    .transpose(1, 2)?
+                    .contiguous()?
+                    .reshape((batch, seq, d_model))?;
+                return linear_forward(&out, &self.proj, compute_dtype);
+            }
+        }
+
+        let q_f32 = q.to_dtype(DType::F32)?;
+        let k_f32 = k_all.to_dtype(DType::F32)?.transpose(2, 3)?.contiguous()?;
+        let scores = q_f32.matmul(&k_f32)?.affine(scale, 0.0)?;
+
+        let masked = if let Some(mask) = causal_mask {
+            scores.broadcast_add(mask)?
+        } else {
+            scores
+        };
+
+        let prob = candle_nn::ops::softmax(&masked, D::Minus1)?;
+        let prob = if prob.dtype() == v_all.dtype() {
+            prob
+        } else {
+            prob.to_dtype(v_all.dtype())?
+        };
+        let out = prob
+            .matmul(&v_all)?
             .transpose(1, 2)?
             .contiguous()?
             .reshape((batch, seq, d_model))?;
@@ -706,6 +835,61 @@ impl Block {
             }
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_cached(
+        &self,
+        x: &Tensor,
+        rope_cos: &Tensor,
+        rope_sin: &Tensor,
+        rope_cos_half: &Tensor,
+        rope_sin_half: &Tensor,
+        causal_mask: Option<&Tensor>,
+        pos_offset: usize,
+        layer_cache: &mut LayerKvCache,
+        compute_dtype: DType,
+    ) -> Result<Tensor, CodecError> {
+        match self.norm_style {
+            NormStyle::Peri => {
+                let normed_attn_in = self.attn_pre_norm.forward_eval(x)?;
+                let attn_out = self.attn.forward_cached(
+                    &normed_attn_in,
+                    rope_cos,
+                    rope_sin,
+                    rope_cos_half,
+                    rope_sin_half,
+                    causal_mask,
+                    pos_offset,
+                    layer_cache,
+                    compute_dtype,
+                )?;
+                let attn_out = self.attn_post_norm.forward_eval(&attn_out)?;
+                let x = (x + attn_out)?;
+
+                let normed_ffn_in = self.ffn_pre_norm.forward_eval(&x)?;
+                let ffn_out = self.ffn.forward(&normed_ffn_in, compute_dtype)?;
+                let ffn_out = self.ffn_post_norm.forward_eval(&ffn_out)?;
+                Ok((x + ffn_out)?)
+            }
+            NormStyle::Post => {
+                let attn_out = self.attn.forward_cached(
+                    x,
+                    rope_cos,
+                    rope_sin,
+                    rope_cos_half,
+                    rope_sin_half,
+                    causal_mask,
+                    pos_offset,
+                    layer_cache,
+                    compute_dtype,
+                )?;
+                let x = self.attn_post_norm.forward_eval(&(x + attn_out)?)?;
+
+                let ffn_out = self.ffn.forward(&x, compute_dtype)?;
+                self.ffn_post_norm.forward_eval(&(x + ffn_out)?)
+            }
+        }
+    }
 }
 
 /// Neural Transformer language model matching `nn.py`.
@@ -720,6 +904,8 @@ pub struct Transformer {
     head: Var,
     rope_cos: Option<Tensor>,
     rope_sin: Option<Tensor>,
+    rope_cos_half: Option<Tensor>,
+    rope_sin_half: Option<Tensor>,
     causal_mask: Tensor,
     named_vars: Vec<(String, Var)>,
     state_vars: BTreeMap<String, Var>,
@@ -811,17 +997,18 @@ impl Transformer {
             init_normal_var((config.vocab_size, config.d_model), 0.02, device, rng)?
         };
 
-        let (rope_cos, rope_sin) = if config.position_type == PositionType::Rope {
-            let (c, s) = build_rope_cache(
-                config.ctx_len,
-                config.d_model / config.n_head,
-                config.rope_base,
-                device,
-            )?;
-            (Some(c), Some(s))
-        } else {
-            (None, None)
-        };
+        let (rope_cos, rope_sin, rope_cos_half, rope_sin_half) =
+            if config.position_type == PositionType::Rope {
+                let (c, s, ch, sh) = build_rope_cache(
+                    config.ctx_len,
+                    config.d_model / config.n_head,
+                    config.rope_base,
+                    device,
+                )?;
+                (Some(c), Some(s), Some(ch), Some(sh))
+            } else {
+                (None, None, None, None)
+            };
 
         let mut named_vars = Vec::new();
         let mut state_vars = BTreeMap::new();
@@ -893,6 +1080,8 @@ impl Transformer {
             head,
             rope_cos,
             rope_sin,
+            rope_cos_half,
+            rope_sin_half,
             causal_mask,
             named_vars,
             state_vars,
@@ -976,6 +1165,143 @@ impl Transformer {
         };
 
         linear_forward(&x, &self.head, compute_dtype)
+    }
+
+    /// Allocates an empty [`KvCache`] sized for this model's executed layer schedule.
+    #[must_use]
+    pub fn new_kv_cache(&self) -> KvCache {
+        KvCache::new(self.block_schedule.len())
+    }
+
+    /// Runs an inference-only KV-cached forward pass over `idx` (`[batch, seq]`, `U32`),
+    /// appending new keys/values to `cache` and returning logits for `output_slice`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CodecError::InvalidConfig`] if the model uses [`PositionType::LearnedRelative`]
+    /// or RoPE caches are missing, [`CodecError::InvalidData`] if `cache` layer count or
+    /// sequence bounds are invalid, or [`CodecError::Candle`] on tensor operation failure.
+    pub fn forward_cached(
+        &self,
+        idx: &Tensor,
+        cache: &mut KvCache,
+        output_slice: OutputSlice,
+        compute_dtype: DType,
+    ) -> Result<Tensor, CodecError> {
+        if self.config.position_type == PositionType::LearnedRelative {
+            return Err(CodecError::InvalidConfig(
+                "KV cache requires RoPE positional embeddings".to_owned(),
+            ));
+        }
+        if cache.layers_len() != self.block_schedule.len() {
+            return Err(CodecError::InvalidData(format!(
+                "KV cache layer count {} does not match executed depth {}",
+                cache.layers_len(),
+                self.block_schedule.len()
+            )));
+        }
+
+        let (batch, seq) = idx.dims2()?;
+        let pos_offset = cache.seq_len();
+        let total_seq = pos_offset.checked_add(seq).ok_or_else(|| {
+            CodecError::InvalidData("KV cache sequence length overflow".to_owned())
+        })?;
+        if seq == 0 || total_seq > self.config.ctx_len {
+            return Err(CodecError::InvalidData(format!(
+                "cached forward seq={seq} at pos_offset={pos_offset} exceeds ctx_len={}",
+                self.config.ctx_len
+            )));
+        }
+
+        let rope_cos = self
+            .rope_cos
+            .as_ref()
+            .ok_or_else(|| CodecError::InvalidConfig("RoPE cosine cache missing".to_owned()))?;
+        let rope_sin = self
+            .rope_sin
+            .as_ref()
+            .ok_or_else(|| CodecError::InvalidConfig("RoPE sine cache missing".to_owned()))?;
+        let rope_cos_half = self.rope_cos_half.as_ref().ok_or_else(|| {
+            CodecError::InvalidConfig("RoPE half cosine cache missing".to_owned())
+        })?;
+        let rope_sin_half = self
+            .rope_sin_half
+            .as_ref()
+            .ok_or_else(|| CodecError::InvalidConfig("RoPE half sine cache missing".to_owned()))?;
+
+        let cos_slice = rope_cos.narrow(2, pos_offset, seq)?;
+        let sin_slice = rope_sin.narrow(2, pos_offset, seq)?;
+        let cos_half_slice = rope_cos_half.narrow(0, pos_offset, seq)?;
+        let sin_half_slice = rope_sin_half.narrow(0, pos_offset, seq)?;
+        let cos_slice = if cos_slice.dtype() == compute_dtype {
+            cos_slice
+        } else {
+            cos_slice.to_dtype(compute_dtype)?
+        };
+        let sin_slice = if sin_slice.dtype() == compute_dtype {
+            sin_slice
+        } else {
+            sin_slice.to_dtype(compute_dtype)?
+        };
+        let cos_half_slice = if cos_half_slice.dtype() == compute_dtype {
+            cos_half_slice
+        } else {
+            cos_half_slice.to_dtype(compute_dtype)?
+        };
+        let sin_half_slice = if sin_half_slice.dtype() == compute_dtype {
+            sin_half_slice
+        } else {
+            sin_half_slice.to_dtype(compute_dtype)?
+        };
+
+        let causal_mask = if seq > 1 {
+            Some(
+                self.causal_mask
+                    .narrow(2, pos_offset, seq)?
+                    .narrow(3, 0, total_seq)?,
+            )
+        } else {
+            None
+        };
+
+        let flat_idx = idx.detach().flatten_all()?;
+        let mut x = self
+            .tok_emb
+            .as_tensor()
+            .index_select(&flat_idx, 0)?
+            .reshape((batch, seq, self.config.d_model))?;
+        if x.dtype() != compute_dtype {
+            x = x.to_dtype(compute_dtype)?;
+        }
+        x = self.emb_norm.forward_eval(&x)?.detach();
+
+        for (layer_idx, &block_idx) in self.block_schedule.iter().enumerate() {
+            let layer_cache = cache.layer_mut(layer_idx)?;
+            x = self.blocks[block_idx]
+                .forward_cached(
+                    &x,
+                    &cos_slice,
+                    &sin_slice,
+                    &cos_half_slice,
+                    &sin_half_slice,
+                    causal_mask.as_ref(),
+                    pos_offset,
+                    layer_cache,
+                    compute_dtype,
+                )?
+                .detach();
+        }
+
+        cache.set_seq_len(total_seq);
+
+        x = self.norm.forward_eval(&x)?;
+        let x = match output_slice {
+            OutputSlice::All => x,
+            OutputSlice::Last => x.narrow(1, seq - 1, 1)?,
+            OutputSlice::Range { start, len } => x.narrow(1, start, len)?,
+        };
+
+        Ok(linear_forward(&x, &self.head, compute_dtype)?.detach())
     }
 
     /// Returns all unique trainable `(name, Var)` pairs in canonical order.
@@ -1249,5 +1575,208 @@ mod tests {
                 assert!((got - want).abs() < 1e-4, "gw mismatch: {got} vs {want}");
             }
         }
+    }
+
+    fn test_rope_config(norm_style: NormStyle) -> ModelConfig {
+        let mut cfg = ModelConfig::tiny(32);
+        cfg.ctx_len = 24;
+        cfg.n_layer = 2;
+        cfg.d_model = 32;
+        cfg.n_head = 4;
+        cfg.d_inner = 64;
+        cfg.dropout = 0.25;
+        cfg.position_type = PositionType::Rope;
+        cfg.norm_style = norm_style;
+        cfg
+    }
+
+    fn assert_close(got: &Tensor, want: &Tensor, tol: f32, ctx: &str) {
+        assert_eq!(got.dims(), want.dims(), "{ctx}: shape mismatch");
+        let got_v = got.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let want_v = want.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        for (i, (g, w)) in got_v.iter().zip(want_v.iter()).enumerate() {
+            assert!(
+                (g - w).abs() < tol,
+                "{ctx}: elem {i} mismatch: got {g} vs want {w} (diff {})",
+                (g - w).abs()
+            );
+        }
+    }
+
+    #[test]
+    fn kv_cache_prefill_and_single_token_steps_match_full_forward() {
+        for norm_style in [NormStyle::Peri, NormStyle::Post] {
+            let cfg = test_rope_config(norm_style);
+            let mut rng = DeterministicRng::from_seed_u64(42);
+            let model = Transformer::new(&cfg, &Device::Cpu, &mut rng).unwrap();
+
+            let p = 5usize;
+            let k = 6usize;
+            let tokens: Vec<u32> = (0..(p + k)).map(|i| ((i * 7 + 3) % 32) as u32).collect();
+
+            let mut cache = model.new_kv_cache();
+            assert!(cache.is_empty());
+            assert_eq!(cache.seq_len(), 0);
+
+            let prefill_idx = Tensor::from_slice(&tokens[..p], (1, p), &Device::Cpu).unwrap();
+            let prefill_logits = model
+                .forward_cached(&prefill_idx, &mut cache, OutputSlice::All, DType::F32)
+                .unwrap();
+            assert_eq!(cache.seq_len(), p);
+            assert!(!cache.is_empty());
+
+            let full_prefill_logits = model
+                .forward(
+                    &prefill_idx,
+                    OutputSlice::All,
+                    &mut ForwardMode::Eval,
+                    DType::F32,
+                )
+                .unwrap();
+            assert_close(
+                &prefill_logits,
+                &full_prefill_logits,
+                1e-4,
+                &format!("{norm_style:?} prefill"),
+            );
+
+            for step in 0..k {
+                let end = p + step + 1;
+                let step_tok =
+                    Tensor::from_slice(&tokens[end - 1..end], (1, 1), &Device::Cpu).unwrap();
+                let cached_logits = model
+                    .forward_cached(&step_tok, &mut cache, OutputSlice::Last, DType::F32)
+                    .unwrap();
+                assert_eq!(cache.seq_len(), end);
+
+                let full_idx = Tensor::from_slice(&tokens[..end], (1, end), &Device::Cpu).unwrap();
+                let full_logits = model
+                    .forward(
+                        &full_idx,
+                        OutputSlice::Last,
+                        &mut ForwardMode::Eval,
+                        DType::F32,
+                    )
+                    .unwrap();
+                assert_close(
+                    &cached_logits,
+                    &full_logits,
+                    1e-4,
+                    &format!("{norm_style:?} step {step}"),
+                );
+            }
+
+            cache.clear();
+            assert!(cache.is_empty());
+            assert_eq!(cache.seq_len(), 0);
+            let prefill_again = model
+                .forward_cached(&prefill_idx, &mut cache, OutputSlice::All, DType::F32)
+                .unwrap();
+            assert_eq!(cache.seq_len(), p);
+            assert_close(
+                &prefill_again,
+                &full_prefill_logits,
+                1e-4,
+                &format!("{norm_style:?} after clear"),
+            );
+        }
+    }
+
+    #[test]
+    fn kv_cache_multi_token_chunk_matches_full_forward() {
+        for norm_style in [NormStyle::Peri, NormStyle::Post] {
+            let cfg = test_rope_config(norm_style);
+            let mut rng = DeterministicRng::from_seed_u64(99);
+            let model = Transformer::new(&cfg, &Device::Cpu, &mut rng).unwrap();
+
+            let tokens: Vec<u32> = (0..12).map(|i| ((i * 5 + 1) % 32) as u32).collect();
+            let batch_tokens: Vec<u32> =
+                tokens.iter().chain(tokens.iter().rev()).copied().collect();
+
+            let mut cache = model.new_kv_cache();
+            let p1 = Tensor::from_slice(
+                &[
+                    tokens[0..4].to_vec(),
+                    tokens[0..4].iter().copied().rev().collect(),
+                ]
+                .concat(),
+                (2, 4),
+                &Device::Cpu,
+            )
+            .unwrap();
+            // Use consistent 2x4 and 2x5 chunks from full 2x9 sequence
+            let seq1: Vec<u32> = (0..9).map(|i| ((i * 5 + 1) % 32) as u32).collect();
+            let seq2: Vec<u32> = (0..9).map(|i| ((i * 3 + 7) % 32) as u32).collect();
+            let full_vec = [seq1.clone(), seq2.clone()].concat();
+            let full_idx = Tensor::from_slice(&full_vec, (2, 9), &Device::Cpu).unwrap();
+            let _ = p1;
+            let _ = batch_tokens;
+
+            let chunk1_vec = [seq1[..4].to_vec(), seq2[..4].to_vec()].concat();
+            let chunk1 = Tensor::from_slice(&chunk1_vec, (2, 4), &Device::Cpu).unwrap();
+            let chunk2_vec = [seq1[4..9].to_vec(), seq2[4..9].to_vec()].concat();
+            let chunk2 = Tensor::from_slice(&chunk2_vec, (2, 5), &Device::Cpu).unwrap();
+
+            let out1 = model
+                .forward_cached(&chunk1, &mut cache, OutputSlice::All, DType::F32)
+                .unwrap();
+            let out2 = model
+                .forward_cached(
+                    &chunk2,
+                    &mut cache,
+                    OutputSlice::Range { start: 1, len: 3 },
+                    DType::F32,
+                )
+                .unwrap();
+            assert_eq!(cache.seq_len(), 9);
+
+            let full_all = model
+                .forward(
+                    &full_idx,
+                    OutputSlice::All,
+                    &mut ForwardMode::Eval,
+                    DType::F32,
+                )
+                .unwrap();
+            let want1 = full_all.narrow(1, 0, 4).unwrap();
+            let want2 = full_all.narrow(1, 5, 3).unwrap();
+            assert_close(&out1, &want1, 1e-4, &format!("{norm_style:?} chunk1"));
+            assert_close(&out2, &want2, 1e-4, &format!("{norm_style:?} chunk2"));
+        }
+    }
+
+    #[test]
+    fn kv_cache_validation_errors() {
+        let mut rel_cfg = test_rope_config(NormStyle::Peri);
+        rel_cfg.position_type = PositionType::LearnedRelative;
+        let mut rng = DeterministicRng::from_seed_u64(7);
+        let rel_model = Transformer::new(&rel_cfg, &Device::Cpu, &mut rng).unwrap();
+        let mut rel_cache = rel_model.new_kv_cache();
+        let tok = Tensor::from_slice(&[1u32], (1, 1), &Device::Cpu).unwrap();
+        let err = rel_model
+            .forward_cached(&tok, &mut rel_cache, OutputSlice::Last, DType::F32)
+            .unwrap_err();
+        assert!(matches!(err, CodecError::InvalidConfig(_)));
+
+        let rope_cfg = test_rope_config(NormStyle::Peri);
+        let rope_model = Transformer::new(&rope_cfg, &Device::Cpu, &mut rng).unwrap();
+        let mut bad_cache = KvCache::new(rope_cfg.n_layer + 1);
+        let err = rope_model
+            .forward_cached(&tok, &mut bad_cache, OutputSlice::Last, DType::F32)
+            .unwrap_err();
+        assert!(matches!(err, CodecError::InvalidData(_)));
+
+        let mut ok_cache = rope_model.new_kv_cache();
+        let empty = Tensor::zeros((1, 0), DType::U32, &Device::Cpu).unwrap();
+        let err = rope_model
+            .forward_cached(&empty, &mut ok_cache, OutputSlice::All, DType::F32)
+            .unwrap_err();
+        assert!(matches!(err, CodecError::InvalidData(_)));
+
+        let over = Tensor::zeros((1, rope_cfg.ctx_len + 1), DType::U32, &Device::Cpu).unwrap();
+        let err = rope_model
+            .forward_cached(&over, &mut ok_cache, OutputSlice::All, DType::F32)
+            .unwrap_err();
+        assert!(matches!(err, CodecError::InvalidData(_)));
     }
 }

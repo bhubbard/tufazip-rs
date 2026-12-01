@@ -11,9 +11,9 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use tracing_subscriber::EnvFilter;
 use tufazip_codec::{
-    clear_stop, is_done, run_codec, AutocastPolicy, CodecConfig, CodecMode, ComputeDType,
-    DeviceChoice, NormStyle, OnlineLoss, PiecewiseLrSchedule, PositionType, RunOutcome,
-    REQUEUE_EXIT_CODE,
+    clear_stop, is_done, run_codec, AutocastPolicy, CodecConfig, CodecMode, CodingPipeline,
+    ComputeDType, DeviceChoice, NormStyle, OnlineLoss, PiecewiseLrSchedule, PositionType,
+    RunOutcome, REQUEUE_EXIT_CODE,
 };
 use tufazip_preprocess::{
     decode_file, encode_bytes, encode_file, encode_with_dictionary, write_tokens_be16, Dictionary,
@@ -35,7 +35,7 @@ const RAW_BYTES: u64 = 1_000_000_000;
 #[derive(Debug, Parser)]
 #[command(
     name = "tufazip",
-    version = "0.2.0",
+    version = env!("CARGO_PKG_VERSION"),
     about = "Pure-Rust port of tufazip v2 neural lossless compressor and decompressor"
 )]
 struct Cli {
@@ -310,6 +310,18 @@ struct CodecArgs {
     stop_after_blocks: Option<usize>,
     #[arg(long)]
     run_dir: Option<PathBuf>,
+    /// Number of online tokens coded per KV-cached chunk before a batched optimizer update.
+    #[arg(long)]
+    online_update_len: Option<usize>,
+    /// Run arithmetic coding synchronously inline instead of overlapping on a background thread.
+    #[arg(long)]
+    sync_coding: bool,
+    /// Chunk size in tokens for TZC1 bounded-RAM streaming (auto-enabled above u32::MAX tokens).
+    #[arg(long)]
+    chunk_tokens: Option<u64>,
+    /// Number of independent TZC1 chunks to process concurrently.
+    #[arg(long)]
+    parallel_chunks: Option<usize>,
 }
 
 impl CodecArgs {
@@ -465,6 +477,18 @@ impl CodecArgs {
         }
         if let Some(ref p) = self.run_dir {
             cfg.run_dir = Some(p.clone());
+        }
+        if let Some(v) = self.online_update_len {
+            cfg.online_update_len = v;
+        }
+        if self.sync_coding {
+            cfg.coding_pipeline = CodingPipeline::Sync;
+        }
+        if let Some(v) = self.chunk_tokens {
+            cfg.chunk_tokens = Some(v);
+        }
+        if let Some(v) = self.parallel_chunks {
+            cfg.parallel_chunks = v;
         }
         Ok(cfg)
     }

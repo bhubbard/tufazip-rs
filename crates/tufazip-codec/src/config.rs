@@ -105,6 +105,17 @@ pub enum CodecMode {
     EstimateOnly,
 }
 
+/// Arithmetic-coding pipeline execution mode during compression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodingPipeline {
+    /// Overlap CPU arithmetic coding on a dedicated background thread with GPU/CPU training.
+    #[default]
+    Async,
+    /// Run arithmetic coding synchronously inline on the main thread.
+    Sync,
+}
+
 /// Linearly interpolated piecewise learning-rate schedule (`lr0[,step1,lr1,...]`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PiecewiseLrSchedule {
@@ -481,6 +492,14 @@ pub struct CodecConfig {
     pub stop_after_blocks: Option<usize>,
     /// Optional directory where `log.txt` is appended.
     pub run_dir: Option<PathBuf>,
+    /// Number of online tokens coded per KV-cached chunk before a batched optimizer update (`1` = standard step-by-step).
+    pub online_update_len: usize,
+    /// Arithmetic-coding pipeline mode (`Async` overlaps CPU coding with backward/Adam).
+    pub coding_pipeline: CodingPipeline,
+    /// Optional chunk size in tokens for `TZC1` bounded-RAM streaming (auto-enabled above `u32::MAX` tokens).
+    pub chunk_tokens: Option<u64>,
+    /// Number of independent `TZC1` chunks to process concurrently (`1` = sequential).
+    pub parallel_chunks: usize,
 }
 
 impl CodecConfig {
@@ -509,6 +528,10 @@ impl CodecConfig {
             checkpoint_every_blocks: 4,
             stop_after_blocks: None,
             run_dir: None,
+            online_update_len: 1,
+            coding_pipeline: CodingPipeline::Async,
+            chunk_tokens: None,
+            parallel_chunks: 1,
         }
     }
 
@@ -537,6 +560,10 @@ impl CodecConfig {
             checkpoint_every_blocks: 2,
             stop_after_blocks: None,
             run_dir: None,
+            online_update_len: 1,
+            coding_pipeline: CodingPipeline::Async,
+            chunk_tokens: None,
+            parallel_chunks: 1,
         }
     }
 
@@ -579,6 +606,32 @@ impl CodecConfig {
                 self.retrain.update_len, self.model.ctx_len
             )));
         }
+        if self.online_update_len == 0 || self.online_update_len > self.model.ctx_len {
+            return Err(CodecError::InvalidConfig(format!(
+                "online_update_len ({}) must be in 1..=ctx_len ({})",
+                self.online_update_len, self.model.ctx_len
+            )));
+        }
+        if self.online_update_len > 1 && self.model.position_type != PositionType::Rope {
+            return Err(CodecError::InvalidConfig(
+                "online_update_len > 1 requires RoPE positional embeddings".to_owned(),
+            ));
+        }
+        if self.online_update_len > 1 && self.online_loss != OnlineLoss::Code {
+            return Err(CodecError::InvalidConfig(
+                "online_update_len > 1 requires online_loss = Code".to_owned(),
+            ));
+        }
+        if self.parallel_chunks == 0 {
+            return Err(CodecError::InvalidConfig(
+                "parallel_chunks must be at least 1".to_owned(),
+            ));
+        }
+        if self.chunk_tokens == Some(0) {
+            return Err(CodecError::InvalidConfig(
+                "chunk_tokens must be positive when set".to_owned(),
+            ));
+        }
         if mode == CodecMode::Decompress && self.max_tokens.is_some() {
             return Err(CodecError::InvalidConfig(
                 "max_tokens applies only when compressing".to_owned(),
@@ -603,6 +656,10 @@ impl CodecConfig {
     /// Computes a deterministic JSON configuration signature used to reject incompatible resumes.
     #[must_use]
     pub fn checkpoint_signature(&self) -> String {
+        fn is_one(v: &usize) -> bool {
+            *v == 1
+        }
+
         #[derive(Serialize)]
         struct Sig<'a> {
             adam_eps: f64,
@@ -623,6 +680,8 @@ impl CodecConfig {
             n_layer: usize,
             norm_style: NormStyle,
             online_loss: OnlineLoss,
+            #[serde(skip_serializing_if = "is_one")]
+            online_update_len: usize,
             position_type: PositionType,
             qk_norm: bool,
             retrain_batch_size: usize,
@@ -657,6 +716,7 @@ impl CodecConfig {
             n_layer: self.model.n_layer,
             norm_style: self.model.norm_style,
             online_loss: self.online_loss,
+            online_update_len: self.online_update_len,
             position_type: self.model.position_type,
             qk_norm: self.model.qk_norm,
             retrain_batch_size: self.retrain.batch_size,

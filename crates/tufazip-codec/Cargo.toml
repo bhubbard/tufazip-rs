@@ -14,12 +14,13 @@ description = "Neural Transformer arithmetic codec, online Adam trainer, prefix 
 [features]
 default = []
 accelerate = ["candle-core/accelerate", "candle-nn/accelerate"]
-metal = ["candle-core/metal", "candle-nn/metal"]
+metal = ["candle-core/metal", "candle-nn/metal", "dep:candle-metal-kernels"]
 cuda = ["candle-core/cuda", "candle-nn/cuda"]
 mkl = ["candle-core/mkl", "candle-nn/mkl"]
 
 [dependencies]
 candle-core.workspace = true
+candle-metal-kernels = { version = "0.11", optional = true }
 candle-nn.workspace = true
 hex.workspace = true
 rand.workspace = true
@@ -29,13 +30,13 @@ rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-tufazip-arith = { version = "0.2.1", path = "../tufazip-arith" }
-tufazip-prior = { version = "0.2.1", path = "../tufazip-prior" }
+tufazip-arith = { version = "0.3.0", path = "../tufazip-arith" }
+tufazip-prior = { version = "0.3.0", path = "../tufazip-prior" }
 
 [dev-dependencies]
-tempfile.workspace = true
 tufazip-preprocess = { path = "../tufazip-preprocess" }
 
 [lints]
