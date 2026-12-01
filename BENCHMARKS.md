@@ -52,7 +52,22 @@ Measured on the expanded in-repo corpus (`435,138` bytes across 25 files) after 
 | **Metal — `v2` 12L Fwd (`F32`, `b=1x192`)** | 51.31 ms (`3,742.0 tok/s`) | **40.29 ms (`4,765.2 tok/s`)** | **1.27&times;** | Fused Metal `RmsNorm` |
 | **Metal — `v2` 12L Fwd (`F32`, `b=4x192`)** | 230.12 ms (`3,337.3 tok/s`) | **169.92 ms (`4,519.7 tok/s`)** | **1.35&times;** | Fused Metal `RmsNorm` |
 
-*Note: On the small `4L/256d` model, Metal `K=16` single-token decode steps (`352.6 tok/s`, `2.904 s`) are host-dispatch bound compared to Apple Accelerate (`6,237.3 tok/s`, `0.164 s`).*
+*Note on Track 4b (`medium` 4L): Track 4b uses `block_len = 256`, `batch_size = 16` (`block_stride = 16`), cold-start (no prior), so `K=16` runs only 8 optimizer updates across the 1,024-token sample (explaining `7.728 bpt` vs `6.072 bpt` at `K=1`). When warmed up, Metal `medium K=16` reaches `3,167.9 tok/s` (`0.323 s`, `5.42&times;` vs `K=1`), while cold-start first-run Metal dispatch measured `352.6 tok/s` (`2.904 s`).*
+
+### `v2` 162.6M Prior-Initialized Online Sweep (`K=1` vs `K=16` vs `K=32`)
+
+Measured end-to-end (`--v2-prior-sweep`) on `256` tokens (`565` raw bytes) of English prose (`README.md`) encoded with `assets/enwik9.voc` and initialized from `assets/weights.bin` (`12L`, `162.6M` params, `ctx_len = 192`, `F32`, `batch = 1`, `retrain_period = 0`, `beta1 = 0.0`, async coding):
+
+| Backend | Stride (`K`) | Compress Time | Throughput | Speedup vs `K=1` | Modeled `bpt` | Modeled `bpb` | Payload `bpb` | Lossless Check |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| **Apple Metal GPU** | `K=1` | 104.49 s | 2.45 tok/s | 1.00&times; | 6.354 | 2.879 | 2.945 | &mdash; |
+| **Apple Metal GPU** | `K=16` | **8.81 s** | **29.06 tok/s** | **11.86&times;** | **6.264** | **2.838** | **2.888** | &mdash; |
+| **Apple Metal GPU** | `K=32` | **5.15 s** | **49.66 tok/s** | **20.27&times;** | 6.270 | 2.841 | 2.903 | Roundtrip OK |
+| **Apple Accelerate** | `K=1` | 127.94 s | 2.00 tok/s | 1.00&times; | 6.354 | 2.879 | 2.945 | &mdash; |
+| **Apple Accelerate** | `K=16` | **14.94 s** | **17.14 tok/s** | **8.57&times;** | **6.264** | **2.838** | **2.903** | &mdash; |
+| **Apple Accelerate** | `K=32` | **9.77 s** | **26.21 tok/s** | **13.10&times;** | 6.270 | 2.841 | 2.903 | Roundtrip OK |
+
+*Upstream `tufalabs.ai/research/tufazip` baseline context: `enwik9` (`1,000,000,000 B`) tokenizes to `285,202,830` tokens (`3.506 B/tok`) and runs `1.04 × 10²⁰` FLOPs in `631,548 s` on 2&times; NVIDIA B200 (`451.6` coded tok/s = `164.7 TFLOPS`, ~3.66% of 2&times; B200 BF16 peak).*
 
 ---
 

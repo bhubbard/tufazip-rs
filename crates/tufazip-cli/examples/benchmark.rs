@@ -25,8 +25,8 @@ use tufazip_arith::{
     BitOutputStream, DEFAULT_STATE_BITS,
 };
 use tufazip_codec::{
-    resolve_device, run_codec, CodecConfig, CodecMode, DeterministicRng, DeviceChoice, ForwardMode,
-    ModelConfig, OnlineLoss, OutputSlice, RunOutcome, Transformer,
+    resolve_device, run_codec, CodecConfig, CodecMode, ComputeDType, DeterministicRng,
+    DeviceChoice, ForwardMode, ModelConfig, OnlineLoss, OutputSlice, RunOutcome, Transformer,
 };
 use tufazip_preprocess::{
     decode_file, decode_tokens, encode_bytes, encode_file, encode_with_dictionary,
@@ -161,6 +161,20 @@ struct ForwardPassMetrics {
 }
 
 #[derive(Debug, Clone, Serialize)]
+struct V2PriorSweepEntry {
+    online_update_len: usize,
+    raw_bytes: usize,
+    input_tokens: usize,
+    compressed_bytes: u64,
+    compress_seconds: f64,
+    compress_tok_per_sec: f64,
+    modeled_bpt: f64,
+    modeled_bpb: f64,
+    payload_bpb: f64,
+    verified_lossless: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct NeuralBench {
     backend: String,
     device_label: String,
@@ -172,6 +186,7 @@ struct NeuralBench {
     medium_kv_cached_compress: SubBenchOutcome<OnlineCodecMetrics>,
     v2_forward_f32: SubBenchOutcome<ForwardPassMetrics>,
     v2_forward_bf16: Option<SubBenchOutcome<ForwardPassMetrics>>,
+    v2_prior_online_sweep: Option<Vec<V2PriorSweepEntry>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -604,7 +619,101 @@ fn run_forward_bench(
     })
 }
 
-fn run_neural_track(root: &Path, corpus: &[u8], backend: &str) -> Result<NeuralBench> {
+fn run_v2_prior_online_sweep(
+    root: &Path,
+    choice: DeviceChoice,
+    max_tokens: usize,
+) -> Result<Vec<V2PriorSweepEntry>> {
+    if max_tokens < 192 {
+        bail!("--v2-sweep-tokens must be at least 192 (got {max_tokens})");
+    }
+    let weights_path = root.join("assets/weights.bin");
+    let vocab_path = root.join("assets/enwik9.voc");
+    let dict = Dictionary::load(&vocab_path)?;
+
+    let mut prose = fs::read(root.join("README.md"))?;
+    prose.push(b'\n');
+    prose.extend(fs::read(root.join("BENCHMARKS.md"))?);
+
+    let all_tokens = encode_with_dictionary(&prose, &dict)?;
+    if all_tokens.len() < max_tokens {
+        bail!(
+            "prose corpus yielded only {} tokens, fewer than requested {max_tokens}",
+            all_tokens.len()
+        );
+    }
+    let slice_tokens = all_tokens[..max_tokens].to_vec();
+    let slice_raw_bytes = decode_tokens(&slice_tokens, &dict)?.len();
+
+    let tmp = tempfile::tempdir()?;
+    let pp_path = tmp.path().join("v2_sweep.pp");
+    write_tokens_be16(&pp_path, &slice_tokens)?;
+
+    let mut entries = Vec::with_capacity(3);
+    for k in [1usize, 16, 32] {
+        eprintln!(
+            "[bench]   Track 4d: v2 162.6M prior-initialized online sweep (K={k}, {max_tokens} tok)..."
+        );
+        let mut cfg = CodecConfig::v2();
+        cfg.device = choice;
+        cfg.dtype = ComputeDType::Fp32;
+        cfg.batch_size = 1;
+        cfg.block_len = slice_tokens.len();
+        cfg.retrain.period = 0;
+        cfg.online_update_len = k;
+        cfg.log_interval = 10_000;
+        cfg.raw_bytes = Some(slice_raw_bytes as u64);
+        cfg.vocab_file = Some(vocab_path.clone());
+        cfg.initial_prior = Some(weights_path.clone());
+
+        let bin_path = tmp.path().join(format!("v2_k{k}.bin"));
+        let stop = Arc::new(AtomicBool::new(false));
+        let summary = match run_codec(&pp_path, &bin_path, &cfg, CodecMode::Compress, stop)? {
+            RunOutcome::Completed(s) => s,
+            RunOutcome::RequeueRequested { .. } => bail!("unexpected requeue"),
+        };
+
+        let verified_lossless = if k == 32 {
+            let dec_path = tmp.path().join("v2_k32_dec.pp");
+            let dec_stop = Arc::new(AtomicBool::new(false));
+            match run_codec(&bin_path, &dec_path, &cfg, CodecMode::Decompress, dec_stop)? {
+                RunOutcome::Completed(_) => {}
+                RunOutcome::RequeueRequested { .. } => bail!("unexpected requeue"),
+            }
+            let decoded = read_tokens_be16(&dec_path)?;
+            if decoded != slice_tokens {
+                bail!("v2 prior sweep K=32 lossless roundtrip mismatch");
+            }
+            true
+        } else {
+            false
+        };
+
+        let compressed_bytes = summary.actual_compressed_bytes.unwrap_or(0);
+        let payload_bpb = (compressed_bytes as f64 * 8.0) / (slice_raw_bytes as f64);
+        entries.push(V2PriorSweepEntry {
+            online_update_len: k,
+            raw_bytes: slice_raw_bytes,
+            input_tokens: summary.original_tokens,
+            compressed_bytes,
+            compress_seconds: summary.elapsed_seconds,
+            compress_tok_per_sec: (summary.original_tokens as f64)
+                / summary.elapsed_seconds.max(1e-9),
+            modeled_bpt: summary.modeled_bits_per_token,
+            modeled_bpb: summary.modeled_bits_per_byte.unwrap_or(f64::NAN),
+            payload_bpb,
+            verified_lossless,
+        });
+    }
+    Ok(entries)
+}
+
+fn run_neural_track(
+    root: &Path,
+    corpus: &[u8],
+    backend: &str,
+    v2_prior_sweep_tokens: Option<usize>,
+) -> Result<NeuralBench> {
     let prefix_bytes = corpus.len().min(32_768);
     let prefix = &corpus[..prefix_bytes];
     let (_dict, tokens, report) = encode_bytes(
@@ -789,6 +898,11 @@ fn run_neural_track(root: &Path, corpus: &[u8], backend: &str) -> Result<NeuralB
         None
     };
 
+    let v2_prior_online_sweep = match v2_prior_sweep_tokens {
+        Some(n) => Some(run_v2_prior_online_sweep(root, choice, n)?),
+        None => None,
+    };
+
     Ok(NeuralBench {
         backend: backend.to_owned(),
         device_label,
@@ -800,6 +914,7 @@ fn run_neural_track(root: &Path, corpus: &[u8], backend: &str) -> Result<NeuralB
         medium_kv_cached_compress: SubBenchOutcome::from_result(medium_kv_res),
         v2_forward_f32: SubBenchOutcome::from_result(v2_forward_f32_res),
         v2_forward_bf16,
+        v2_prior_online_sweep,
     })
 }
 
@@ -1032,6 +1147,8 @@ fn main() -> Result<()> {
     let mut backend = "cpu".to_owned();
     let mut only_neural = false;
     let mut emit_json = false;
+    let mut v2_prior_sweep = false;
+    let mut v2_sweep_tokens = 256usize;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -1043,6 +1160,15 @@ fn main() -> Result<()> {
             }
             "--only-neural" => only_neural = true,
             "--json" => emit_json = true,
+            "--v2-prior-sweep" => v2_prior_sweep = true,
+            "--v2-sweep-tokens" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--v2-sweep-tokens requires an argument"))?;
+                v2_sweep_tokens = raw
+                    .parse()
+                    .with_context(|| format!("invalid --v2-sweep-tokens {raw:?}"))?;
+            }
             other => bail!("unknown flag: {other}"),
         }
     }
@@ -1073,7 +1199,8 @@ fn main() -> Result<()> {
         Some(run_prior_track(&root)?)
     };
     eprintln!("[bench] Track 4/5: tufazip-codec neural backend ({backend})...");
-    let neural = run_neural_track(&root, &corpus, &backend)?;
+    let sweep_tokens = v2_prior_sweep.then_some(v2_sweep_tokens);
+    let neural = run_neural_track(&root, &corpus, &backend, sweep_tokens)?;
     let ratios = if only_neural {
         None
     } else {
@@ -1178,6 +1305,29 @@ fn main() -> Result<()> {
                 f.batch4_seq192_median_ms,
                 f.batch4_tok_per_sec
             );
+        }
+        if let Some(sweep) = &report.neural.v2_prior_online_sweep {
+            let k1_tps = sweep.first().map_or(0.0, |e| e.compress_tok_per_sec);
+            for e in sweep {
+                let speedup = if k1_tps > 0.0 {
+                    e.compress_tok_per_sec / k1_tps
+                } else {
+                    1.0
+                };
+                println!(
+                    "  neural v2 prior sweep (K={:>2}, {} tok / {} B): comp={:.2}s ({:.2} tok/s, {:.2}x), modeled_bpt={:.3}, modeled_bpb={:.3}, payload_bpb={:.3}{}",
+                    e.online_update_len,
+                    e.input_tokens,
+                    e.raw_bytes,
+                    e.compress_seconds,
+                    e.compress_tok_per_sec,
+                    speedup,
+                    e.modeled_bpt,
+                    e.modeled_bpb,
+                    e.payload_bpb,
+                    if e.verified_lossless { " [roundtrip OK]" } else { "" }
+                );
+            }
         }
     }
 
