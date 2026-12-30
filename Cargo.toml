@@ -15,7 +15,7 @@ rust-version = "1.81"
 license = "MIT"
 authors = ["Brandon Hubbard <brandon@brandonhubbard.com>"]
 repository = "https://github.com/bhubbard/tufazip-rs"
-homepage = "https://code.brandonhubbard.com/tufazip-rs/"
+homepage = "https://docs.hubbardlabs.com/tufazip-rs/"
 readme = "README.md"
 
 [workspace.dependencies]

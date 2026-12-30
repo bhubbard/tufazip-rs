@@ -8,7 +8,7 @@ authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
 readme.workspace = true
-documentation = "https://code.brandonhubbard.com/tufazip-rs/api/tufazip/"
+documentation = "https://docs.hubbardlabs.com/tufazip-rs/api/tufazip/"
 description = "Command-line interface for tufazip pure-Rust neural lossless compression and decompression"
 
 [[bin]]

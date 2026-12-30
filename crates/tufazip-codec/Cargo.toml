@@ -8,7 +8,7 @@ authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
 readme.workspace = true
-documentation = "https://code.brandonhubbard.com/tufazip-rs/api/tufazip_codec/"
+documentation = "https://docs.hubbardlabs.com/tufazip-rs/api/tufazip_codec/"
 description = "Neural Transformer arithmetic codec, online Adam trainer, prefix replay, and checkpointing for tufazip"
 
 [features]

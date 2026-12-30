@@ -8,7 +8,7 @@ authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
 readme.workspace = true
-documentation = "https://code.brandonhubbard.com/tufazip-rs/api/tufazip_preprocess/"
+documentation = "https://docs.hubbardlabs.com/tufazip-rs/api/tufazip_preprocess/"
 description = "Pure-Rust port of Fabrice Bellard's NNCP dictionary-based text preprocessor"
 
 [dependencies]

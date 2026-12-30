@@ -4,9 +4,9 @@
 
 It is a pure-Rust port of [Tufalabs/tufazip](https://github.com/Tufalabs/tufazip) (`tufazip v2`) compiled into a single native binary with **zero Python required**, combining Fabrice Bellard's NNCP dictionary preprocessor, a Peri-RMSNorm SwiGLU Transformer with online Adam adaptation and prefix replay, and a resumable 32-bit arithmetic coder.
 
-- **GitHub Pages:** <https://code.brandonhubbard.com/tufazip-rs/>
-- **Rustdoc API Reference:** <https://code.brandonhubbard.com/tufazip-rs/api/>
-- **Benchmarks:** [`BENCHMARKS.md`](BENCHMARKS.md) &amp; [Live Benchmarks](https://code.brandonhubbard.com/tufazip-rs/#benchmarks)
+- **GitHub Pages:** <https://docs.hubbardlabs.com/tufazip-rs/>
+- **Rustdoc API Reference:** <https://docs.hubbardlabs.com/tufazip-rs/api/>
+- **Benchmarks:** [`BENCHMARKS.md`](BENCHMARKS.md) &amp; [Live Benchmarks](https://docs.hubbardlabs.com/tufazip-rs/#benchmarks)
 
 ## Example Use Cases
 
